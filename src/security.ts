@@ -4,17 +4,20 @@ import net from "node:net";
 function isPrivateIPv4(ip: string): boolean {
   const parts = ip.split(".").map(Number);
   if (parts.length !== 4 || parts.some((n) => !Number.isInteger(n) || n < 0 || n > 255)) return true;
-  const [a, b] = parts;
+  const [a, b, c] = parts;
   return a === 0 || a === 10 || a === 127 || (a === 169 && b === 254) ||
     (a === 172 && b >= 16 && b <= 31) || (a === 192 && b === 168) ||
-    (a === 100 && b >= 64 && b <= 127) || (a === 198 && (b === 18 || b === 19)) || a >= 224;
+    (a === 192 && b === 0) || (a === 192 && b === 88 && c === 99) ||
+    (a === 198 && (b === 18 || b === 19 || b === 51)) ||
+    (a === 203 && b === 0 && c === 113) ||
+    (a === 100 && b >= 64 && b <= 127) || a >= 224;
 }
 
 function isPrivateIPv6(ip: string): boolean {
   const value = ip.toLowerCase().split("%")[0];
-  return value === "::" || value === "::1" || value.startsWith("fc") || value.startsWith("fd") ||
-    /^fe[89ab]/.test(value) || value.startsWith("::ffff:127.") || value.startsWith("::ffff:10.") ||
-    value.startsWith("::ffff:192.168.") || value.startsWith("::ffff:169.254.");
+  // Block all IPv4-mapped IPv6 forms to avoid alternate encodings of private IPv4 addresses.
+  return value === "::" || value === "::1" || value.startsWith("::ffff:") ||
+    value.startsWith("fc") || value.startsWith("fd") || /^fe[89ab]/.test(value) || value.startsWith("ff");
 }
 
 export async function validateRemoteUrl(raw: string): Promise<{ addresses: string[] }> {
