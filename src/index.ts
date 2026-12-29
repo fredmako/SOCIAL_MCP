@@ -33,6 +33,12 @@ function sendJson(res: ServerResponse, status: number, body: unknown) {
   res.end(JSON.stringify(body));
 }
 
+function getTwitterBearerToken(): string {
+  const token = process.env.TWITTER_BEARER_TOKEN;
+  if (!token) throw new Error("TWITTER_BEARER_TOKEN is not configured");
+  return token;
+}
+
 function getTwitterClient() {
   const appKey = process.env.TWITTER_CONSUMER_KEY;
   const appSecret = process.env.TWITTER_CONSUMER_SECRET;
@@ -117,6 +123,25 @@ function buildServer() {
         const client = getTwitterClient();
         const { data } = await client.v2.tweet(text);
         return { content: [{ type: "text", text: `Posted X post ID: ${data.id}` }] };
+      } catch (error) {
+        return { content: [{ type: "text", text: error instanceof Error ? error.message : "X API error" }], isError: true };
+      }
+    });
+
+    server.registerTool("get_recent_posts", {
+      description: "Optional legacy X connector: retrieve recent public posts for an X user ID.",
+      inputSchema: { userId: z.string().min(1), count: z.number().int().min(1).max(20).default(5) },
+    }, async ({ userId, count }) => {
+      try {
+        const token = getTwitterBearerToken();
+        const response = await fetch(`https://api.twitter.com/2/users/${encodeURIComponent(userId)}/tweets?max_results=${count}`, {
+          headers: { Authorization: `Bearer ${token}` },
+          signal: AbortSignal.timeout(10000),
+        });
+        if (!response.ok) return { content: [{ type: "text", text: `X API returned HTTP ${response.status}` }], isError: true };
+        const data = await response.json() as { data?: Array<{ text: string }> };
+        const posts = data.data?.map((post) => post.text).join("\\n\\n") || "No posts found";
+        return { content: [{ type: "text", text: posts }] };
       } catch (error) {
         return { content: [{ type: "text", text: error instanceof Error ? error.message : "X API error" }], isError: true };
       }
