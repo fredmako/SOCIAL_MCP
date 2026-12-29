@@ -71,7 +71,7 @@ function buildServer() {
   const postTweetSchema: z.ZodRawShape = { text: z.string().min(1).max(280) };
   const recentPostsSchema: z.ZodRawShape = { userId: z.string().min(1), count: z.number().int().min(1).max(20).default(5) };
   const readUploadedTextFileSchema: z.ZodRawShape = {
-    fileId: z.string().regex(/^[0-9a-f-]{36}\\.(txt|md|csv|json)$/i),
+    fileId: z.string().regex(/^[0-9a-f-]{36}\.(txt|md|csv|json)$/i),
     maxCharacters: z.number().int().min(100).max(50000).default(12000),
   };
 
