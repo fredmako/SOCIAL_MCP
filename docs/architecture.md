@@ -23,3 +23,15 @@
 4. Audio ingestion worker with redirect revalidation, byte/time limits, decoding, transcription, and chunking.
 5. Isolated Playwright workers with per-user encrypted sessions and approval-gated actions.
 6. ChatGPT Apps SDK widget and explicit file handoff, plus responsive standalone web UI.
+
+
+## Durable task execution foundation
+
+The feature branch now includes a file-backed task store and one in-process worker:
+- Tasks are persisted atomically to a local JSON file.
+- MCP tools can create, inspect, list, and cancel tasks.
+- The worker currently supports read-only public webpage inspection.
+- Interrupted running tasks are re-queued on service restart.
+- Running-task cancellation is cooperative and takes effect after the active browser request returns.
+
+This queue is intentionally single-instance. A multi-replica deployment needs a transactional database or managed queue, leases/heartbeats, per-tenant authorization, and worker isolation.
