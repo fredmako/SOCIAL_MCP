@@ -9,6 +9,7 @@ import { randomUUID } from "node:crypto";
 import path from "node:path";
 import { validateRemoteUrl } from "./security.js";
 import { readPage } from "./browser.js";
+import { TaskStore } from "./tasks.js";
 
 dotenv.config();
 
@@ -18,6 +19,7 @@ const DATA_DIR = path.resolve(process.env.WEBAGENT_DATA_DIR || "./data");
 const UPLOAD_DIR = path.join(DATA_DIR, "uploads");
 const MAX_FILE_BYTES = Number(process.env.MAX_FILE_BYTES) || 25 * 1024 * 1024;
 const ALLOW_LEGACY_X_TOOLS = process.env.ENABLE_X_TOOLS === "true";
+const taskStore = new TaskStore(DATA_DIR);
 
 if (!MCP_SHARED_SECRET && process.env.NODE_ENV === "production") {
   throw new Error("MCP_SHARED_SECRET is required in production");
@@ -87,6 +89,46 @@ function buildServer() {
     } catch (error) {
       return { content: [{ type: "text", text: error instanceof Error ? error.message : "Browser request failed" }], isError: true };
     }
+  });
+
+  server.registerTool("create_agent_task", {
+    description: "Queue a durable read-only public webpage research task. Returns a task ID for progress tracking.",
+    inputSchema: { url: z.string().url(), maxCharacters: z.number().int().min(500).max(20000).default(8000) },
+  }, async ({ url, maxCharacters }) => {
+    try {
+      await validateRemoteUrl(url);
+      const task = await taskStore.create({ url, maxCharacters });
+      return { content: [{ type: "text", text: JSON.stringify(task) }] };
+    } catch (error) {
+      return { content: [{ type: "text", text: error instanceof Error ? error.message : "Could not create task" }], isError: true };
+    }
+  });
+
+  server.registerTool("get_agent_task", {
+    description: "Get the status, progress, and result of a WebAgent AI task.",
+    inputSchema: { taskId: z.string().uuid() },
+  }, async ({ taskId }) => {
+    const task = await taskStore.get(taskId);
+    return task
+      ? { content: [{ type: "text", text: JSON.stringify(task) }] }
+      : { content: [{ type: "text", text: "Task not found" }], isError: true };
+  });
+
+  server.registerTool("list_agent_tasks", {
+    description: "List recent WebAgent AI tasks and their statuses.",
+    inputSchema: { limit: z.number().int().min(1).max(50).default(20) },
+  }, async ({ limit }) => ({
+    content: [{ type: "text", text: JSON.stringify(await taskStore.list(limit), null, 2) }],
+  }));
+
+  server.registerTool("cancel_agent_task", {
+    description: "Cancel a queued task or request cancellation of a running task.",
+    inputSchema: { taskId: z.string().uuid() },
+  }, async ({ taskId }) => {
+    const task = await taskStore.cancel(taskId);
+    return task
+      ? { content: [{ type: "text", text: JSON.stringify(task) }] }
+      : { content: [{ type: "text", text: "Task not found" }], isError: true };
   });
 
   server.registerTool("list_uploaded_files", {
@@ -215,6 +257,37 @@ async function handleUpload(req: IncomingMessage, res: ServerResponse) {
   req.pipe(busboy);
 }
 
+
+async function runTaskWorker(): Promise<void> {
+  while (true) {
+    const task = await taskStore.claimNext().catch((error) => {
+      console.error("Task queue claim failed", error);
+      return undefined;
+    });
+    if (!task) {
+      await new Promise((resolve) => setTimeout(resolve, 1000));
+      continue;
+    }
+    try {
+      await taskStore.update(task.id, { progress: 20, message: "Inspecting public webpage" });
+      const result = await readPage(task.input.url, task.input.maxCharacters);
+      const latest = await taskStore.get(task.id);
+      if (latest?.cancellationRequested) {
+        await taskStore.update(task.id, { status: "cancelled", progress: 100, message: "Cancelled after the active browser request completed" });
+      } else {
+        await taskStore.update(task.id, { status: "completed", progress: 100, message: "Webpage research completed", result });
+      }
+    } catch (error) {
+      await taskStore.update(task.id, {
+        status: "failed",
+        progress: 100,
+        message: "Task failed",
+        error: error instanceof Error ? error.message : "Unknown worker error",
+      });
+    }
+  }
+}
+
 const httpServer = createServer(async (req, res) => {
   try {
     const pathname = new URL(req.url || "/", "http://localhost").pathname;
@@ -234,4 +307,5 @@ const httpServer = createServer(async (req, res) => {
   }
 });
 
+void taskStore.recover().then(() => runTaskWorker()).catch((error) => console.error("Task worker failed to start", error));
 httpServer.listen(PORT, () => console.log(`webagent-ai listening on port ${PORT}`));
