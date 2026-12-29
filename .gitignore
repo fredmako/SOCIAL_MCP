@@ -1,6 +1,8 @@
-node_modules
+node_modules/
+dist/
+data/
 .env
-
-build_errors.txt
-bash.exe.stackdump
-nul
+.env.*
+!.env.example
+*.log
+.DS_Store
