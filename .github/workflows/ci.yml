@@ -4,15 +4,27 @@ on:
     branches: ["main", "feat/**"]
   pull_request:
     branches: ["main"]
+permissions:
+  contents: read
+concurrency:
+  group: webagent-ci-${{ github.ref }}
+  cancel-in-progress: true
 jobs:
   build-and-test:
     runs-on: ubuntu-latest
+    timeout-minutes: 15
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-node@v4
+      - name: Checkout
+        uses: actions/checkout@v4
+      - name: Set up Node.js
+        uses: actions/setup-node@v4
         with:
-          node-version: 20
-      - run: npm install
-      - run: npx playwright install --with-deps chromium
-      - run: npm run build
-      - run: npm test
+          node-version: 22
+      - name: Install dependencies
+        run: npm install --no-audit --no-fund
+      - name: Install Playwright Chromium
+        run: npx playwright install --with-deps chromium
+      - name: Type-check and build
+        run: npm run build
+      - name: Run tests
+        run: npm test
