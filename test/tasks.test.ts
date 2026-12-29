@@ -41,3 +41,17 @@ test("cancels queued tasks and records a running cancellation request", async ()
     await rm(dir, { recursive: true, force: true });
   }
 });
+
+test("separate tenant stores cannot read each other's tasks", async () => {
+  const dir = await mkdtemp(path.join(tmpdir(), "webagent-tenant-tasks-"));
+  try {
+    const alpha = new TaskStore(path.join(dir, "alpha"));
+    const beta = new TaskStore(path.join(dir, "beta"));
+    const task = await alpha.create({ url: "https://example.com", maxCharacters: 1000 });
+    assert.equal(await alpha.get(task.id), task);
+    assert.equal(await beta.get(task.id), undefined);
+    assert.equal((await beta.list()).length, 0);
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});
