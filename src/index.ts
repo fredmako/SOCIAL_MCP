@@ -54,6 +54,10 @@ function getTwitterClient() {
 
 function buildServer() {
   const server = new McpServer({ name: "webagent-ai", version: "0.3.0" }, { capabilities: { tools: {} } });
+  // Isolate the SDK's deeply recursive registerTool generic behind a narrow local signature.
+  const registerTool = (server as unknown as {
+    registerTool: (...args: unknown[]) => unknown;
+  }).registerTool.bind(server);
 
   // Explicitly type tool input shapes to keep MCP SDK/Zod generic inference bounded.
   const validateAudioLinkSchema: z.ZodRawShape = { url: z.string().url() };
@@ -75,7 +79,7 @@ function buildServer() {
     maxCharacters: z.number().int().min(100).max(50000).default(12000),
   };
 
-  server.registerTool("webagent_capabilities", {
+  registerTool("webagent_capabilities", {
     description: "Describe WebAgent AI capabilities and current implementation boundaries.",
     inputSchema: emptySchema,
   }, async () => ({
@@ -87,10 +91,10 @@ function buildServer() {
     }, null, 2) }],
   }));
 
-  server.registerTool("validate_audio_link", {
+  registerTool("validate_audio_link", {
     description: "Validate an HTTP(S) audio URL and reject local/private network destinations. This does not download or transcribe audio.",
     inputSchema: validateAudioLinkSchema,
-  }, async ({ url }) => {
+  }, async ({ url }: { url: string }) => {
     try {
       const result = await validateRemoteUrl(url);
       return { content: [{ type: "text", text: JSON.stringify({ safe: true, url, resolvedAddresses: result.addresses, note: "URL validation only; fetching requires the isolated ingestion worker." }) }] };
@@ -99,10 +103,10 @@ function buildServer() {
     }
   });
 
-  server.registerTool("browser_read_url", {
+  registerTool("browser_read_url", {
     description: "Open a public HTTP(S) page in a temporary browser context within the service process and return its title and readable text. Read-only; does not log in, click, submit, or bypass access controls.",
     inputSchema: browserReadUrlSchema,
-  }, async ({ url, maxCharacters }) => {
+  }, async ({ url, maxCharacters }: { url: string; maxCharacters: number }) => {
     try {
       const result = await readPage(url, maxCharacters);
       return { content: [{ type: "text", text: JSON.stringify(result) }] };
@@ -111,10 +115,10 @@ function buildServer() {
     }
   });
 
-  server.registerTool("create_agent_task", {
+  registerTool("create_agent_task", {
     description: "Queue a durable read-only public webpage research task. Returns a task ID for progress tracking.",
     inputSchema: createAgentTaskSchema,
-  }, async ({ url, maxCharacters }) => {
+  }, async ({ url, maxCharacters }: { url: string; maxCharacters: number }) => {
     try {
       await validateRemoteUrl(url);
       const task = await taskStore.create({ url, maxCharacters });
@@ -124,34 +128,34 @@ function buildServer() {
     }
   });
 
-  server.registerTool("get_agent_task", {
+  registerTool("get_agent_task", {
     description: "Get the status, progress, and result of a WebAgent AI task.",
     inputSchema: taskIdSchema,
-  }, async ({ taskId }) => {
+  }, async ({ taskId }: { taskId: string }) => {
     const task = await taskStore.get(taskId);
     return task
       ? { content: [{ type: "text", text: JSON.stringify(task) }] }
       : { content: [{ type: "text", text: "Task not found" }], isError: true };
   });
 
-  server.registerTool("list_agent_tasks", {
+  registerTool("list_agent_tasks", {
     description: "List recent WebAgent AI tasks and their statuses.",
     inputSchema: listAgentTasksSchema,
-  }, async ({ limit }) => ({
+  }, async ({ limit }: { limit: number }) => ({
     content: [{ type: "text", text: JSON.stringify(await taskStore.list(limit), null, 2) }],
   }));
 
-  server.registerTool("cancel_agent_task", {
+  registerTool("cancel_agent_task", {
     description: "Cancel a queued task or request cancellation of a running task.",
     inputSchema: taskIdSchema,
-  }, async ({ taskId }) => {
+  }, async ({ taskId }: { taskId: string }) => {
     const task = await taskStore.cancel(taskId);
     return task
       ? { content: [{ type: "text", text: JSON.stringify(task) }] }
       : { content: [{ type: "text", text: "Task not found" }], isError: true };
   });
 
-  server.registerTool("list_uploaded_files", {
+  registerTool("list_uploaded_files", {
     description: "List files uploaded to this WebAgent AI instance.",
     inputSchema: emptySchema,
   }, async () => {
@@ -167,20 +171,20 @@ function buildServer() {
     return { content: [{ type: "text", text: JSON.stringify(files, null, 2) }] };
   });
 
-  server.registerTool("read_uploaded_text_file", {
+  registerTool("read_uploaded_text_file", {
     description: "Read an uploaded plain-text, Markdown, CSV, or JSON file by its generated file ID.",
     inputSchema: readUploadedTextFileSchema,
-  }, async ({ fileId, maxCharacters }) => {
+  }, async ({ fileId, maxCharacters }: { fileId: string; maxCharacters: number }) => {
     const filePath = path.join(UPLOAD_DIR, path.basename(fileId));
     const content = await readFile(filePath, "utf8");
     return { content: [{ type: "text", text: content.slice(0, maxCharacters) }] };
   });
 
   if (ALLOW_LEGACY_X_TOOLS) {
-    server.registerTool("post_tweet", {
+    registerTool("post_tweet", {
       description: "Optional legacy X connector: post a tweet using configured user credentials.",
       inputSchema: postTweetSchema,
-    }, async ({ text }) => {
+    }, async ({ text }: { text: string }) => {
       try {
         const client = getTwitterClient();
         const { data } = await client.v2.tweet(text);
@@ -190,10 +194,10 @@ function buildServer() {
       }
     });
 
-    server.registerTool("get_recent_posts", {
+    registerTool("get_recent_posts", {
       description: "Optional legacy X connector: retrieve recent public posts for an X user ID.",
       inputSchema: recentPostsSchema,
-    }, async ({ userId, count }) => {
+    }, async ({ userId, count }: { userId: string; count: number }) => {
       try {
         const token = getTwitterBearerToken();
         const response = await fetch(`https://api.twitter.com/2/users/${encodeURIComponent(userId)}/tweets?max_results=${count}`, {
