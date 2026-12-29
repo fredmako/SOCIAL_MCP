@@ -31,7 +31,7 @@ export function loadTenantSecrets(rawTenantKeys?: string, legacySecret?: string)
     if (legacySecret.length < 32) throw new Error("MCP_SHARED_SECRET must be at least 32 characters");
     tenants.set("default", Buffer.from(legacySecret, "utf8"));
   }
-  if (!tenants.size) throw new Error("Configure WEBAGENT_TENANT_KEYS or MCP_SHARED_SECRET");
+
 
   return tenants;
 }
