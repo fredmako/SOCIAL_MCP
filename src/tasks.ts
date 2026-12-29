@@ -14,6 +14,7 @@ export interface AgentTask {
   updatedAt: string;
   result?: { url: string; title: string; text: string };
   error?: string;
+  cancellationRequested?: boolean;
 }
 interface State { tasks: AgentTask[] }
 
@@ -94,6 +95,11 @@ export class TaskStore {
       if (task.status === "queued") {
         task.status = "cancelled";
         task.message = "Cancelled before execution";
+        task.updatedAt = new Date().toISOString();
+        await this.writeState(state);
+      } else if (task.status === "running") {
+        task.cancellationRequested = true;
+        task.message = "Cancellation requested";
         task.updatedAt = new Date().toISOString();
         await this.writeState(state);
       }
