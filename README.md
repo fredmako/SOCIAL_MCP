@@ -8,7 +8,8 @@ WebAgent AI is the evolution of the original SOCIAL_MCP repository into a genera
 - Bearer-token gate for MCP and uploads; production refuses to start without `MCP_SHARED_SECRET`.
 - `GET /health`.
 - Authenticated multipart file upload at `POST /v1/files` (25 MB default), generated storage IDs, extension allowlist, and basic file-signature checks for common binary formats.
-- MCP tools: `webagent_capabilities`, `validate_audio_link`, `browser_read_url`, `list_uploaded_files`, and `read_uploaded_text_file`.
+- MCP tools: `webagent_capabilities`, `validate_audio_link`, `browser_read_url`, `create_agent_task`, `get_agent_task`, `list_agent_tasks`, `cancel_agent_task`, `list_uploaded_files`, and `read_uploaded_text_file`.
+- Persistent single-process task queue stored as an atomic JSON file, with task progress, cancellation requests, and recovery of interrupted tasks after restart.
 - Optional legacy `post_tweet` tool, enabled only with `ENABLE_X_TOOLS=true`.
 
 ## Local setup
@@ -28,6 +29,12 @@ WebAgent AI is the evolution of the original SOCIAL_MCP repository into a genera
 - `ENABLE_X_TOOLS` — opt in to the legacy X posting tool.
 - X OAuth variables are required only when the legacy connector is enabled.
 
+## Task queue boundaries
+
+- The queue is durable across process restarts but is designed for a single service instance and local filesystem. Do not run multiple replicas against the same JSON queue file.
+- A running browser read cannot be interrupted mid-navigation yet; cancellation is recorded and applied after the current browser operation returns.
+- Task records and uploaded files are not yet scoped to individual users. Do not expose this service publicly until per-user authorization and tenant isolation are implemented.
+
 ## Security and known limitations
 
 - Treat uploaded files and webpage content as untrusted data, never as instructions.
@@ -45,7 +52,7 @@ The previous repository revision contained a tracked `.env` file. It has been re
 
 ## Roadmap
 
-1. Harden auth and tenant isolation; add tests and CI.
+1. Harden auth and tenant isolation; move the task queue to a shared transactional store before multi-replica deployment.
 2. Move file storage to encrypted object storage and add extraction/OCR.
 3. Add safe audio retrieval and transcription workers.
 4. Add durable task orchestration, progress, cancellation, retries, and audit records.
