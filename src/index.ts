@@ -169,7 +169,7 @@ function buildServer() {
 
   server.registerTool("read_uploaded_text_file", {
     description: "Read an uploaded plain-text, Markdown, CSV, or JSON file by its generated file ID.",
-    inputSchema: { fileId: z.string().regex(/^[0-9a-f-]{36}\.(txt|md|csv|json)$/i), maxCharacters: z.number().int().min(100).max(50000).default(12000) },
+    inputSchema: readUploadedTextFileSchema,
   }, async ({ fileId, maxCharacters }) => {
     const filePath = path.join(UPLOAD_DIR, path.basename(fileId));
     const content = await readFile(filePath, "utf8");
