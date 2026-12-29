@@ -14,6 +14,7 @@ test("rejects local hostnames, unsupported schemes, and URL credentials", async 
   await assert.rejects(() => validateRemoteUrl("https://user:pass@example.com/"));
 });
 
-test("rejects loopback IPv6", async () => {
+test("rejects loopback and IPv4-mapped IPv6", async () => {
   await assert.rejects(() => validateRemoteUrl("http://[::1]/"));
+  await assert.rejects(() => validateRemoteUrl("http://[::ffff:7f00:1]/"));
 });
