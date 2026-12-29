@@ -39,7 +39,6 @@ function getTwitterClient() {
   const accessToken = process.env.TWITTER_ACCESS_TOKEN;
   const accessSecret = process.env.TWITTER_ACCESS_TOKEN_SECRET;
   if (!appKey || !appSecret || !accessToken || !accessSecret) throw new Error("X OAuth 1.0a credentials are not configured");
-  // Load the optional legacy connector only when enabled and configured.
   // eslint-disable-next-line @typescript-eslint/no-var-requires
   const { TwitterApi } = require("twitter-api-v2");
   return new TwitterApi({ appKey, appSecret, accessToken, accessSecret });
@@ -130,50 +129,63 @@ function buildServer() {
 async function handleUpload(req: IncomingMessage, res: ServerResponse) {
   await mkdir(UPLOAD_DIR, { recursive: true });
   const busboy = Busboy({ headers: req.headers, limits: { files: 1, fileSize: MAX_FILE_BYTES, fields: 5 } });
-  let saved = false;
+  let fileSeen = false;
   let uploadError: string | undefined;
+  let savedFile: { id: string; bytes: number; originalName: string } | undefined;
+  let writePromise = Promise.resolve();
 
   busboy.on("file", (_field, stream, info) => {
-    const originalName = path.basename(info.filename || "upload").replace(/[^a-zA-Z0-9._-]/g, "_").slice(0, 120);
-    const ext = path.extname(originalName).toLowerCase();
-    const allowed = new Set([".pdf", ".txt", ".md", ".csv", ".json", ".png", ".jpg", ".jpeg", ".webp", ".docx"]);
-    if (!allowed.has(ext)) {
-      uploadError = "Unsupported file extension";
-      stream.resume();
-      return;
-    }
-    const id = randomUUID() + ext;
-    const chunks: Buffer[] = [];
-    let bytes = 0;
-    stream.on("data", (chunk: Buffer) => { bytes += chunk.length; chunks.push(chunk); });
-    stream.on("limit", () => { uploadError = "File exceeds upload size limit"; });
-    stream.on("end", async () => {
-      if (uploadError) return;
-      try {
-        const data = Buffer.concat(chunks);
-        const signatures: Record<string, (b: Buffer) => boolean> = {
-          ".pdf": (b) => b.subarray(0, 5).toString() === "%PDF-",
-          ".png": (b) => b.subarray(0, 8).equals(Buffer.from([137,80,78,71,13,10,26,10])),
-          ".jpg": (b) => b[0] === 0xff && b[1] === 0xd8 && b[2] === 0xff,
-          ".jpeg": (b) => b[0] === 0xff && b[1] === 0xd8 && b[2] === 0xff,
-          ".webp": (b) => b.subarray(0,4).toString() === "RIFF" && b.subarray(8,12).toString() === "WEBP",
-          ".docx": (b) => b[0] === 0x50 && b[1] === 0x4b,
-        };
-        if (signatures[ext] && !signatures[ext](data)) { uploadError = "File signature does not match its extension"; return; }
-        if ([".txt", ".md", ".csv", ".json"].includes(ext)) {
-          try { new TextDecoder("utf-8", { fatal: true }).decode(data); } catch { uploadError = "Text file is not valid UTF-8"; return; }
-        }
-        await writeFile(path.join(UPLOAD_DIR, id), data, { flag: "wx" });
-        await writeFile(path.join(UPLOAD_DIR, id + ".meta.json"), JSON.stringify({ originalName, extension: ext, bytes, contentType: info.mimeType }));
-        saved = true;
-      } catch { uploadError = "Could not save uploaded file"; }
-    });
+    fileSeen = true;
+    writePromise = (async () => {
+      const originalName = path.basename(info.filename || "upload").replace(/[^a-zA-Z0-9._-]/g, "_").slice(0, 120);
+      const ext = path.extname(originalName).toLowerCase();
+      const allowed = new Set([".pdf", ".txt", ".md", ".csv", ".json", ".png", ".jpg", ".jpeg", ".webp", ".docx"]);
+      if (!allowed.has(ext)) {
+        uploadError = "Unsupported file extension";
+        for await (const _chunk of stream) { /* drain */ }
+        return;
+      }
+      const chunks: Buffer[] = [];
+      let bytes = 0;
+      for await (const chunk of stream) {
+        const buffer = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
+        bytes += buffer.length;
+        chunks.push(buffer);
+      }
+      if (stream.truncated || bytes > MAX_FILE_BYTES) {
+        uploadError = "File exceeds upload size limit";
+        return;
+      }
+      const data = Buffer.concat(chunks);
+      const signatures: Record<string, (b: Buffer) => boolean> = {
+        ".pdf": (b) => b.subarray(0, 5).toString() === "%PDF-",
+        ".png": (b) => b.subarray(0, 8).equals(Buffer.from([137,80,78,71,13,10,26,10])),
+        ".jpg": (b) => b[0] === 0xff && b[1] === 0xd8 && b[2] === 0xff,
+        ".jpeg": (b) => b[0] === 0xff && b[1] === 0xd8 && b[2] === 0xff,
+        ".webp": (b) => b.subarray(0,4).toString() === "RIFF" && b.subarray(8,12).toString() === "WEBP",
+        ".docx": (b) => b[0] === 0x50 && b[1] === 0x4b,
+      };
+      if (signatures[ext] && !signatures[ext](data)) {
+        uploadError = "File signature does not match its extension";
+        return;
+      }
+      if ([".txt", ".md", ".csv", ".json"].includes(ext)) {
+        try { new TextDecoder("utf-8", { fatal: true }).decode(data); }
+        catch { uploadError = "Text file is not valid UTF-8"; return; }
+      }
+      const id = randomUUID() + ext;
+      await writeFile(path.join(UPLOAD_DIR, id), data, { flag: "wx" });
+      await writeFile(path.join(UPLOAD_DIR, id + ".meta.json"), JSON.stringify({ originalName, extension: ext, bytes, contentType: info.mimeType }));
+      savedFile = { id, bytes, originalName };
+    })().catch(() => { uploadError = "Could not process uploaded file"; });
   });
+
   busboy.on("error", () => { uploadError = "Invalid multipart upload"; });
-  busboy.on("finish", () => {
+  busboy.on("finish", async () => {
+    await writePromise;
     if (uploadError) return sendJson(res, 400, { error: uploadError });
-    if (!saved) return sendJson(res, 400, { error: "No file received" });
-    return sendJson(res, 201, { success: true, message: "File uploaded", note: "Files are stored locally; production object storage and per-user isolation are not yet configured." });
+    if (!fileSeen || !savedFile) return sendJson(res, 400, { error: "No file received" });
+    return sendJson(res, 201, { success: true, file: savedFile, note: "Local storage only; production object storage and per-user isolation are not yet configured." });
   });
   req.pipe(busboy);
 }
