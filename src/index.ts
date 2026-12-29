@@ -67,6 +67,9 @@ function buildServer() {
   };
   const taskIdSchema: z.ZodRawShape = { taskId: z.string().uuid() };
   const listAgentTasksSchema: z.ZodRawShape = { limit: z.number().int().min(1).max(50).default(20) };
+  const emptySchema: z.ZodRawShape = {};
+  const postTweetSchema: z.ZodRawShape = { text: z.string().min(1).max(280) };
+  const recentPostsSchema: z.ZodRawShape = { userId: z.string().min(1), count: z.number().int().min(1).max(20).default(5) };
   const readUploadedTextFileSchema: z.ZodRawShape = {
     fileId: z.string().regex(/^[0-9a-f-]{36}\\.(txt|md|csv|json)$/i),
     maxCharacters: z.number().int().min(100).max(50000).default(12000),
@@ -74,7 +77,7 @@ function buildServer() {
 
   server.registerTool("webagent_capabilities", {
     description: "Describe WebAgent AI capabilities and current implementation boundaries.",
-    inputSchema: {},
+    inputSchema: emptySchema,
   }, async () => ({
     content: [{ type: "text", text: JSON.stringify({
       product: "WebAgent AI",
@@ -110,7 +113,7 @@ function buildServer() {
 
   server.registerTool("create_agent_task", {
     description: "Queue a durable read-only public webpage research task. Returns a task ID for progress tracking.",
-    inputSchema: { url: z.string().url(), maxCharacters: z.number().int().min(500).max(20000).default(8000) },
+    inputSchema: createAgentTaskSchema,
   }, async ({ url, maxCharacters }) => {
     try {
       await validateRemoteUrl(url);
@@ -140,7 +143,7 @@ function buildServer() {
 
   server.registerTool("cancel_agent_task", {
     description: "Cancel a queued task or request cancellation of a running task.",
-    inputSchema: { taskId: z.string().uuid() },
+    inputSchema: taskIdSchema,
   }, async ({ taskId }) => {
     const task = await taskStore.cancel(taskId);
     return task
@@ -176,7 +179,7 @@ function buildServer() {
   if (ALLOW_LEGACY_X_TOOLS) {
     server.registerTool("post_tweet", {
       description: "Optional legacy X connector: post a tweet using configured user credentials.",
-      inputSchema: { text: z.string().min(1).max(280) },
+      inputSchema: postTweetSchema,
     }, async ({ text }) => {
       try {
         const client = getTwitterClient();
@@ -189,7 +192,7 @@ function buildServer() {
 
     server.registerTool("get_recent_posts", {
       description: "Optional legacy X connector: retrieve recent public posts for an X user ID.",
-      inputSchema: { userId: z.string().min(1), count: z.number().int().min(1).max(20).default(5) },
+      inputSchema: recentPostsSchema,
     }, async ({ userId, count }) => {
       try {
         const token = getTwitterBearerToken();
