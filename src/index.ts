@@ -2,20 +2,35 @@ import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { StreamableHTTPServerTransport } from "@modelcontextprotocol/sdk/server/streamableHttp.js";
 import { z } from "zod";
 import dotenv from "dotenv";
+import Busboy from "busboy";
 import { createServer, IncomingMessage, ServerResponse } from "node:http";
+import { mkdir, readFile, readdir, stat, writeFile } from "node:fs/promises";
+import { randomUUID } from "node:crypto";
+import path from "node:path";
+import { validateRemoteUrl } from "./security.js";
+import { readPage } from "./browser.js";
 
 dotenv.config();
 
-// ---- Config / env ----
 const PORT = Number(process.env.PORT) || 3000;
 const MCP_SHARED_SECRET = process.env.MCP_SHARED_SECRET;
+const DATA_DIR = path.resolve(process.env.WEBAGENT_DATA_DIR || "./data");
+const UPLOAD_DIR = path.join(DATA_DIR, "uploads");
+const MAX_FILE_BYTES = Number(process.env.MAX_FILE_BYTES) || 25 * 1024 * 1024;
+const ALLOW_LEGACY_X_TOOLS = process.env.ENABLE_X_TOOLS === "true";
 
-function getBearerToken(): string {
-  const token = process.env.TWITTER_BEARER_TOKEN;
-  if (!token) {
-    throw new Error("TWITTER_BEARER_TOKEN not found in environment variables");
-  }
-  return token;
+if (!MCP_SHARED_SECRET && process.env.NODE_ENV === "production") {
+  throw new Error("MCP_SHARED_SECRET is required in production");
+}
+
+function isAuthorized(req: IncomingMessage): boolean {
+  if (!MCP_SHARED_SECRET) return process.env.ALLOW_INSECURE_LOCAL === "true" && process.env.NODE_ENV !== "production";
+  return req.headers.authorization === `Bearer ${MCP_SHARED_SECRET}`;
+}
+
+function sendJson(res: ServerResponse, status: number, body: unknown) {
+  res.writeHead(status, { "content-type": "application/json; charset=utf-8" });
+  res.end(JSON.stringify(body));
 }
 
 function getTwitterClient() {
@@ -23,118 +38,163 @@ function getTwitterClient() {
   const appSecret = process.env.TWITTER_CONSUMER_SECRET;
   const accessToken = process.env.TWITTER_ACCESS_TOKEN;
   const accessSecret = process.env.TWITTER_ACCESS_TOKEN_SECRET;
-
-  if (!appKey || !appSecret || !accessToken || !accessSecret) {
-    throw new Error("Missing OAuth 1.0a credentials for posting tweets");
-  }
-
+  if (!appKey || !appSecret || !accessToken || !accessSecret) throw new Error("X OAuth 1.0a credentials are not configured");
+  // Load the optional legacy connector only when enabled and configured.
+  // eslint-disable-next-line @typescript-eslint/no-var-requires
   const { TwitterApi } = require("twitter-api-v2");
   return new TwitterApi({ appKey, appSecret, accessToken, accessSecret });
 }
 
-const postTweetInputSchema = z.object({ text: z.string().max(280) });
-const getRecentPostsInputSchema = z.object({
-  userId: z.string().min(1),
-  count: z.number().min(1).max(20).default(5),
-});
-
-// ---- Start server over HTTP with shared-secret check ----
 function buildServer() {
-  const server = new McpServer(
-    { name: "social-mcp", version: "1.0.0" },
-    {
-      capabilities: { tools: {} },
-    }
-  );
+  const server = new McpServer({ name: "webagent-ai", version: "0.2.0" }, { capabilities: { tools: {} } });
 
-  (server.registerTool as any)(
-    "post_tweet",
-    {
-      description: "Post a tweet to X/Twitter on the user's behalf",
-      inputSchema: postTweetInputSchema,
-    },
-    async (args: { text: string }) => {
+  server.registerTool("webagent_capabilities", {
+    description: "Describe WebAgent AI capabilities and current implementation boundaries.",
+    inputSchema: {},
+  }, async () => ({
+    content: [{ type: "text", text: JSON.stringify({
+      product: "WebAgent AI",
+      available: ["safe_url_validation", "browser_page_read", "file_upload", "uploaded_file_listing", "text_file_reading"],
+      planned: ["PDF_and_office_document_extraction", "OCR", "audio_download_and_transcription", "durable_task_queue", "user_sessions", "ChatGPT_Apps_SDK_attachment_bridge", "approval_workflows"],
+      limits: { maxUploadBytes: MAX_FILE_BYTES, browserMode: "isolated, unauthenticated read-only page inspection" },
+    }, null, 2) }],
+  }));
+
+  server.registerTool("validate_audio_link", {
+    description: "Validate an HTTP(S) audio URL and reject local/private network destinations. This does not download or transcribe audio.",
+    inputSchema: { url: z.string().url() },
+  }, async ({ url }) => {
+    try {
+      const result = await validateRemoteUrl(url);
+      return { content: [{ type: "text", text: JSON.stringify({ safe: true, url, resolvedAddresses: result.addresses, note: "URL validation only; fetching requires the isolated ingestion worker." }) }] };
+    } catch (error) {
+      return { content: [{ type: "text", text: error instanceof Error ? error.message : "URL rejected" }], isError: true };
+    }
+  });
+
+  server.registerTool("browser_read_url", {
+    description: "Open a public HTTP(S) page in an isolated browser and return its title and readable text. Read-only; does not log in, click, submit, or bypass access controls.",
+    inputSchema: { url: z.string().url(), maxCharacters: z.number().int().min(500).max(20000).default(8000) },
+  }, async ({ url, maxCharacters }) => {
+    try {
+      const result = await readPage(url, maxCharacters);
+      return { content: [{ type: "text", text: JSON.stringify(result) }] };
+    } catch (error) {
+      return { content: [{ type: "text", text: error instanceof Error ? error.message : "Browser request failed" }], isError: true };
+    }
+  });
+
+  server.registerTool("list_uploaded_files", {
+    description: "List files uploaded to this WebAgent AI instance.",
+    inputSchema: {},
+  }, async () => {
+    await mkdir(UPLOAD_DIR, { recursive: true });
+    const names = await readdir(UPLOAD_DIR);
+    const files = await Promise.all(names.filter((name) => !name.endsWith(".meta.json")).map(async (name) => {
+      const filePath = path.join(UPLOAD_DIR, name);
+      const info = await stat(filePath);
+      let metadata: Record<string, unknown> = {};
+      try { metadata = JSON.parse(await readFile(filePath + ".meta.json", "utf8")); } catch {}
+      return { id: name, size: info.size, uploadedAt: info.mtime.toISOString(), ...metadata };
+    }));
+    return { content: [{ type: "text", text: JSON.stringify(files, null, 2) }] };
+  });
+
+  server.registerTool("read_uploaded_text_file", {
+    description: "Read an uploaded plain-text, Markdown, CSV, or JSON file by its generated file ID.",
+    inputSchema: { fileId: z.string().regex(/^[0-9a-f-]{36}\.(txt|md|csv|json)$/i), maxCharacters: z.number().int().min(100).max(50000).default(12000) },
+  }, async ({ fileId, maxCharacters }) => {
+    const filePath = path.join(UPLOAD_DIR, path.basename(fileId));
+    const content = await readFile(filePath, "utf8");
+    return { content: [{ type: "text", text: content.slice(0, maxCharacters) }] };
+  });
+
+  if (ALLOW_LEGACY_X_TOOLS) {
+    server.registerTool("post_tweet", {
+      description: "Optional legacy X connector: post a tweet using configured user credentials.",
+      inputSchema: { text: z.string().min(1).max(280) },
+    }, async ({ text }) => {
       try {
-        const { text } = args;
         const client = getTwitterClient();
         const { data } = await client.v2.tweet(text);
-        return { content: [{ type: "text", text: `Posted: ${data.id}` }] };
-      } catch (err: any) {
-        const message = err?.data?.detail || err?.message || "Unknown error";
-        return { content: [{ type: "text", text: `Twitter error: ${message}` }], isError: true };
+        return { content: [{ type: "text", text: `Posted X post ID: ${data.id}` }] };
+      } catch (error) {
+        return { content: [{ type: "text", text: error instanceof Error ? error.message : "X API error" }], isError: true };
       }
-    }
-  );
-
-  (server.registerTool as any)(
-    "get_recent_posts",
-    {
-      description: "Get recent tweets for a user",
-      inputSchema: getRecentPostsInputSchema,
-    },
-    async (args: { userId: string; count?: number }) => {
-      try {
-        const { userId, count } = args;
-        const token = getBearerToken();
-        const safeCount = count ?? 5;
-
-        const res = await fetch(
-          `https://api.twitter.com/2/users/${userId}/tweets?max_results=${safeCount}`,
-          { headers: { Authorization: `Bearer ${token}` } }
-        );
-
-        if (!res.ok) {
-          return { content: [{ type: "text", text: `Twitter API error: ${res.status}` }], isError: true };
-        }
-
-        const data = (await res.json()) as { data?: Array<{ text: string }> };
-        const tweets = data?.data?.map((t) => t.text).join("\n\n") || "No tweets found";
-        return { content: [{ type: "text", text: tweets }] };
-      } catch (err: any) {
-        return { content: [{ type: "text", text: `Failed: ${err?.message || err}` }], isError: true };
-      }
-    }
-  );
+    });
+  }
 
   return server;
 }
 
-const httpServer = createServer(async (req: IncomingMessage, res: ServerResponse) => {
-  try {
-    if (MCP_SHARED_SECRET) {
-      const auth = req.headers.authorization;
-      if (auth !== `Bearer ${MCP_SHARED_SECRET}`) {
-        res.writeHead(401, { "Content-Type": "application/json" });
-        res.end(JSON.stringify({ error: "Unauthorized" }));
-        return;
-      }
-    }
-    const server = buildServer();
-    const transport = new StreamableHTTPServerTransport({
-      sessionIdGenerator: undefined,
-    });
+async function handleUpload(req: IncomingMessage, res: ServerResponse) {
+  await mkdir(UPLOAD_DIR, { recursive: true });
+  const busboy = Busboy({ headers: req.headers, limits: { files: 1, fileSize: MAX_FILE_BYTES, fields: 5 } });
+  let saved = false;
+  let uploadError: string | undefined;
 
+  busboy.on("file", (_field, stream, info) => {
+    const originalName = path.basename(info.filename || "upload").replace(/[^a-zA-Z0-9._-]/g, "_").slice(0, 120);
+    const ext = path.extname(originalName).toLowerCase();
+    const allowed = new Set([".pdf", ".txt", ".md", ".csv", ".json", ".png", ".jpg", ".jpeg", ".webp", ".docx"]);
+    if (!allowed.has(ext)) {
+      uploadError = "Unsupported file extension";
+      stream.resume();
+      return;
+    }
+    const id = randomUUID() + ext;
+    const chunks: Buffer[] = [];
+    let bytes = 0;
+    stream.on("data", (chunk: Buffer) => { bytes += chunk.length; chunks.push(chunk); });
+    stream.on("limit", () => { uploadError = "File exceeds upload size limit"; });
+    stream.on("end", async () => {
+      if (uploadError) return;
+      try {
+        const data = Buffer.concat(chunks);
+        const signatures: Record<string, (b: Buffer) => boolean> = {
+          ".pdf": (b) => b.subarray(0, 5).toString() === "%PDF-",
+          ".png": (b) => b.subarray(0, 8).equals(Buffer.from([137,80,78,71,13,10,26,10])),
+          ".jpg": (b) => b[0] === 0xff && b[1] === 0xd8 && b[2] === 0xff,
+          ".jpeg": (b) => b[0] === 0xff && b[1] === 0xd8 && b[2] === 0xff,
+          ".webp": (b) => b.subarray(0,4).toString() === "RIFF" && b.subarray(8,12).toString() === "WEBP",
+          ".docx": (b) => b[0] === 0x50 && b[1] === 0x4b,
+        };
+        if (signatures[ext] && !signatures[ext](data)) { uploadError = "File signature does not match its extension"; return; }
+        if ([".txt", ".md", ".csv", ".json"].includes(ext)) {
+          try { new TextDecoder("utf-8", { fatal: true }).decode(data); } catch { uploadError = "Text file is not valid UTF-8"; return; }
+        }
+        await writeFile(path.join(UPLOAD_DIR, id), data, { flag: "wx" });
+        await writeFile(path.join(UPLOAD_DIR, id + ".meta.json"), JSON.stringify({ originalName, extension: ext, bytes, contentType: info.mimeType }));
+        saved = true;
+      } catch { uploadError = "Could not save uploaded file"; }
+    });
+  });
+  busboy.on("error", () => { uploadError = "Invalid multipart upload"; });
+  busboy.on("finish", () => {
+    if (uploadError) return sendJson(res, 400, { error: uploadError });
+    if (!saved) return sendJson(res, 400, { error: "No file received" });
+    return sendJson(res, 201, { success: true, message: "File uploaded", note: "Files are stored locally; production object storage and per-user isolation are not yet configured." });
+  });
+  req.pipe(busboy);
+}
+
+const httpServer = createServer(async (req, res) => {
+  try {
+    const pathname = new URL(req.url || "/", "http://localhost").pathname;
+    if (req.method === "GET" && pathname === "/health") return sendJson(res, 200, { ok: true, service: "webagent-ai" });
+    if (pathname === "/mcp" || pathname === "/v1/files") {
+      if (!isAuthorized(req)) return sendJson(res, 401, { error: "Unauthorized" });
+    }
+    if (req.method === "POST" && pathname === "/v1/files") return await handleUpload(req, res);
+    if (pathname !== "/mcp") return sendJson(res, 404, { error: "Not found" });
+    const server = buildServer();
+    const transport = new StreamableHTTPServerTransport({ sessionIdGenerator: undefined });
     await server.connect(transport);
     await transport.handleRequest(req, res);
-  } catch (err) {
-    console.error("MCP request error:", err);
-
-    if (!res.headersSent) {
-      res.writeHead(500, { "Content-Type": "application/json" });
-      res.end(
-        JSON.stringify({
-          jsonrpc: "2.0",
-          error: {
-            code: -32603,
-            message: "Internal server error",
-          },
-          id: null,
-        })
-      );
-    }
+  } catch (error) {
+    console.error("WebAgent request error", error);
+    if (!res.headersSent) sendJson(res, 500, { error: "Internal server error" });
   }
 });
 
-httpServer.listen(PORT, () => {
-  console.log(`social-mcp server listening on port ${PORT}`);
-});
+httpServer.listen(PORT, () => console.log(`webagent-ai listening on port ${PORT}`));
