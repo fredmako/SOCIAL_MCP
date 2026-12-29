@@ -10,24 +10,34 @@ import path from "node:path";
 import { validateRemoteUrl } from "./security.js";
 import { readPage } from "./browser.js";
 import { TaskStore } from "./tasks.js";
+import { loadTenantSecrets, resolveTenantId } from "./tenant-auth.js";
 
 dotenv.config();
 
 const PORT = Number(process.env.PORT) || 3000;
 const MCP_SHARED_SECRET = process.env.MCP_SHARED_SECRET;
 const DATA_DIR = path.resolve(process.env.WEBAGENT_DATA_DIR || "./data");
-const UPLOAD_DIR = path.join(DATA_DIR, "uploads");
+const tenantSecrets = loadTenantSecrets(process.env.WEBAGENT_TENANT_KEYS, MCP_SHARED_SECRET);
+const taskStores = new Map<string, TaskStore>();
+
+function taskStoreFor(tenantId: string): TaskStore {
+  let store = taskStores.get(tenantId);
+  if (!store) {
+    store = new TaskStore(path.join(DATA_DIR, "tenants", tenantId));
+    taskStores.set(tenantId, store);
+  }
+  return store;
+}
+
+function uploadDirFor(tenantId: string): string {
+  return path.join(DATA_DIR, "tenants", tenantId, "uploads");
+}
 const MAX_FILE_BYTES = Number(process.env.MAX_FILE_BYTES) || 25 * 1024 * 1024;
 const ALLOW_LEGACY_X_TOOLS = process.env.ENABLE_X_TOOLS === "true";
 const taskStore = new TaskStore(DATA_DIR);
 
 if (!MCP_SHARED_SECRET && process.env.NODE_ENV === "production") {
   throw new Error("MCP_SHARED_SECRET is required in production");
-}
-
-function isAuthorized(req: IncomingMessage): boolean {
-  if (!MCP_SHARED_SECRET) return process.env.ALLOW_INSECURE_LOCAL === "true" && process.env.NODE_ENV !== "production";
-  return req.headers.authorization === `Bearer ${MCP_SHARED_SECRET}`;
 }
 
 function sendJson(res: ServerResponse, status: number, body: unknown) {
@@ -52,7 +62,8 @@ function getTwitterClient() {
   return new TwitterApi({ appKey, appSecret, accessToken, accessSecret });
 }
 
-function buildServer() {
+function buildServer(tenantId: string) {
+  const taskStore = taskStoreFor(tenantId);
   const server = new McpServer({ name: "webagent-ai", version: "0.3.0" }, { capabilities: { tools: {} } });
   // Isolate the SDK's deeply recursive registerTool generic behind a narrow local signature.
   const registerTool = (server as unknown as {
@@ -217,7 +228,8 @@ function buildServer() {
   return server;
 }
 
-async function handleUpload(req: IncomingMessage, res: ServerResponse) {
+async function handleUpload(req: IncomingMessage, res: ServerResponse, tenantId: string) {
+  const UPLOAD_DIR = uploadDirFor(tenantId);
   await mkdir(UPLOAD_DIR, { recursive: true });
   const busboy = Busboy({ headers: req.headers, limits: { files: 1, fileSize: MAX_FILE_BYTES, fields: 5 } });
   let fileSeen = false;
@@ -284,31 +296,34 @@ async function handleUpload(req: IncomingMessage, res: ServerResponse) {
 
 async function runTaskWorker(): Promise<void> {
   while (true) {
-    const task = await taskStore.claimNext().catch((error) => {
-      console.error("Task queue claim failed", error);
-      return undefined;
-    });
-    if (!task) {
-      await new Promise((resolve) => setTimeout(resolve, 1000));
-      continue;
-    }
-    try {
-      await taskStore.update(task.id, { progress: 20, message: "Inspecting public webpage" });
-      const result = await readPage(task.input.url, task.input.maxCharacters);
-      const latest = await taskStore.get(task.id);
-      if (latest?.cancellationRequested) {
-        await taskStore.update(task.id, { status: "cancelled", progress: 100, message: "Cancelled after the active browser request completed" });
-      } else {
-        await taskStore.update(task.id, { status: "completed", progress: 100, message: "Webpage research completed", result });
-      }
-    } catch (error) {
-      await taskStore.update(task.id, {
-        status: "failed",
-        progress: 100,
-        message: "Task failed",
-        error: error instanceof Error ? error.message : "Unknown worker error",
+    let claimed = false;
+    for (const [tenantId, taskStore] of taskStores) {
+      const task = await taskStore.claimNext().catch((error) => {
+        console.error(`Task queue claim failed for tenant ${tenantId}`, error);
+        return undefined;
       });
+      if (!task) continue;
+      claimed = true;
+      try {
+        await taskStore.update(task.id, { progress: 20, message: "Inspecting public webpage" });
+        const result = await readPage(task.input.url, task.input.maxCharacters);
+        const latest = await taskStore.get(task.id);
+        if (latest?.cancellationRequested) {
+          await taskStore.update(task.id, { status: "cancelled", progress: 100, message: "Cancelled after the active browser request completed" });
+        } else {
+          await taskStore.update(task.id, { status: "completed", progress: 100, message: "Webpage research completed", result });
+        }
+      } catch (error) {
+        await taskStore.update(task.id, {
+          status: "failed",
+          progress: 100,
+          message: "Task failed",
+          error: error instanceof Error ? error.message : "Unknown worker error",
+        });
+      }
+      break;
     }
+    if (!claimed) await new Promise((resolve) => setTimeout(resolve, 1000));
   }
 }
 
@@ -316,12 +331,12 @@ const httpServer = createServer(async (req, res) => {
   try {
     const pathname = new URL(req.url || "/", "http://localhost").pathname;
     if (req.method === "GET" && pathname === "/health") return sendJson(res, 200, { ok: true, service: "webagent-ai" });
-    if (pathname === "/mcp" || pathname === "/v1/files") {
-      if (!isAuthorized(req)) return sendJson(res, 401, { error: "Unauthorized" });
-    }
-    if (req.method === "POST" && pathname === "/v1/files") return await handleUpload(req, res);
+    if (pathname !== "/mcp" && pathname !== "/v1/files") return sendJson(res, 404, { error: "Not found" });
+    const tenantId = resolveTenantId(req.headers.authorization, tenantSecrets);
+    if (!tenantId) return sendJson(res, 401, { error: "Unauthorized" });
+    if (req.method === "POST" && pathname === "/v1/files") return await handleUpload(req, res, tenantId);
     if (pathname !== "/mcp") return sendJson(res, 404, { error: "Not found" });
-    const server = buildServer();
+    const server = buildServer(tenantId);
     const transport = new StreamableHTTPServerTransport({ sessionIdGenerator: undefined });
     await server.connect(transport);
     await transport.handleRequest(req, res);
@@ -331,5 +346,7 @@ const httpServer = createServer(async (req, res) => {
   }
 });
 
-void taskStore.recover().then(() => runTaskWorker()).catch((error) => console.error("Task worker failed to start", error));
+void Promise.all([...tenantSecrets.keys()].map((tenantId) => taskStoreFor(tenantId).recover()))
+  .then(() => runTaskWorker())
+  .catch((error) => console.error("Task worker failed to start", error));
 httpServer.listen(PORT, () => console.log(`webagent-ai listening on port ${PORT}`));
