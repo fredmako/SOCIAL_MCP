@@ -153,7 +153,7 @@ function buildServer() {
 
   server.registerTool("list_uploaded_files", {
     description: "List files uploaded to this WebAgent AI instance.",
-    inputSchema: {},
+    inputSchema: emptySchema,
   }, async () => {
     await mkdir(UPLOAD_DIR, { recursive: true });
     const names = await readdir(UPLOAD_DIR);
