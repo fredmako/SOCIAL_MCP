@@ -53,7 +53,24 @@ function getTwitterClient() {
 }
 
 function buildServer() {
-  const server = new McpServer({ name: "webagent-ai", version: "0.2.0" }, { capabilities: { tools: {} } });
+  const server = new McpServer({ name: "webagent-ai", version: "0.3.0" }, { capabilities: { tools: {} } });
+
+  // Explicitly type tool input shapes to keep MCP SDK/Zod generic inference bounded.
+  const validateAudioLinkSchema: z.ZodRawShape = { url: z.string().url() };
+  const browserReadUrlSchema: z.ZodRawShape = {
+    url: z.string().url(),
+    maxCharacters: z.number().int().min(500).max(20000).default(8000),
+  };
+  const createAgentTaskSchema: z.ZodRawShape = {
+    url: z.string().url(),
+    maxCharacters: z.number().int().min(500).max(20000).default(8000),
+  };
+  const taskIdSchema: z.ZodRawShape = { taskId: z.string().uuid() };
+  const listAgentTasksSchema: z.ZodRawShape = { limit: z.number().int().min(1).max(50).default(20) };
+  const readUploadedTextFileSchema: z.ZodRawShape = {
+    fileId: z.string().regex(/^[0-9a-f-]{36}\\.(txt|md|csv|json)$/i),
+    maxCharacters: z.number().int().min(100).max(50000).default(12000),
+  };
 
   server.registerTool("webagent_capabilities", {
     description: "Describe WebAgent AI capabilities and current implementation boundaries.",
@@ -69,7 +86,7 @@ function buildServer() {
 
   server.registerTool("validate_audio_link", {
     description: "Validate an HTTP(S) audio URL and reject local/private network destinations. This does not download or transcribe audio.",
-    inputSchema: { url: z.string().url() },
+    inputSchema: validateAudioLinkSchema,
   }, async ({ url }) => {
     try {
       const result = await validateRemoteUrl(url);
@@ -80,8 +97,8 @@ function buildServer() {
   });
 
   server.registerTool("browser_read_url", {
-    description: "Open a public HTTP(S) page in an isolated browser and return its title and readable text. Read-only; does not log in, click, submit, or bypass access controls.",
-    inputSchema: { url: z.string().url(), maxCharacters: z.number().int().min(500).max(20000).default(8000) },
+    description: "Open a public HTTP(S) page in a temporary browser context within the service process and return its title and readable text. Read-only; does not log in, click, submit, or bypass access controls.",
+    inputSchema: browserReadUrlSchema,
   }, async ({ url, maxCharacters }) => {
     try {
       const result = await readPage(url, maxCharacters);
@@ -106,7 +123,7 @@ function buildServer() {
 
   server.registerTool("get_agent_task", {
     description: "Get the status, progress, and result of a WebAgent AI task.",
-    inputSchema: { taskId: z.string().uuid() },
+    inputSchema: taskIdSchema,
   }, async ({ taskId }) => {
     const task = await taskStore.get(taskId);
     return task
@@ -116,7 +133,7 @@ function buildServer() {
 
   server.registerTool("list_agent_tasks", {
     description: "List recent WebAgent AI tasks and their statuses.",
-    inputSchema: { limit: z.number().int().min(1).max(50).default(20) },
+    inputSchema: listAgentTasksSchema,
   }, async ({ limit }) => ({
     content: [{ type: "text", text: JSON.stringify(await taskStore.list(limit), null, 2) }],
   }));
