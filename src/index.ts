@@ -34,10 +34,10 @@ function uploadDirFor(tenantId: string): string {
 }
 const MAX_FILE_BYTES = Number(process.env.MAX_FILE_BYTES) || 25 * 1024 * 1024;
 const ALLOW_LEGACY_X_TOOLS = process.env.ENABLE_X_TOOLS === "true";
-const taskStore = new TaskStore(DATA_DIR);
 
-if (!MCP_SHARED_SECRET && process.env.NODE_ENV === "production") {
-  throw new Error("MCP_SHARED_SECRET is required in production");
+
+if (tenantSecrets.size === 0 && process.env.NODE_ENV === "production") {
+  throw new Error("WEBAGENT_TENANT_KEYS or MCP_SHARED_SECRET is required in production");
 }
 
 function sendJson(res: ServerResponse, status: number, body: unknown) {
@@ -64,6 +64,7 @@ function getTwitterClient() {
 
 function buildServer(tenantId: string) {
   const taskStore = taskStoreFor(tenantId);
+  const UPLOAD_DIR = uploadDirFor(tenantId);
   const server = new McpServer({ name: "webagent-ai", version: "0.3.0" }, { capabilities: { tools: {} } });
   // Isolate the SDK's deeply recursive registerTool generic behind a narrow local signature.
   const registerTool = (server as unknown as {
@@ -96,8 +97,8 @@ function buildServer(tenantId: string) {
   }, async () => ({
     content: [{ type: "text", text: JSON.stringify({
       product: "WebAgent AI",
-      available: ["safe_url_validation", "browser_page_read", "file_upload", "uploaded_file_listing", "text_file_reading", "durable_single_instance_task_queue", "task_progress_and_cancellation"],
-      planned: ["PDF_and_office_document_extraction", "OCR", "audio_download_and_transcription", "multi_tenant_user_sessions", "isolated_browser_workers", "ChatGPT_Apps_SDK_attachment_bridge", "approval_workflows"],
+      available: ["safe_url_validation", "browser_page_read", "file_upload", "tenant_scoped_uploaded_file_listing", "tenant_scoped_text_file_reading", "tenant_scoped_api_key_authentication", "tenant_scoped_task_queues", "task_progress_and_cancellation"],
+      planned: ["PDF_and_office_document_extraction", "OCR", "audio_download_and_transcription", "identity_provider_sessions", "isolated_browser_workers", "ChatGPT_Apps_SDK_attachment_bridge", "approval_workflows"],
       limits: { maxUploadBytes: MAX_FILE_BYTES, browserMode: "in-process, unauthenticated, read-only page inspection", taskQueue: "durable local JSON store; single service instance only" },
     }, null, 2) }],
   }));
@@ -332,7 +333,8 @@ const httpServer = createServer(async (req, res) => {
     const pathname = new URL(req.url || "/", "http://localhost").pathname;
     if (req.method === "GET" && pathname === "/health") return sendJson(res, 200, { ok: true, service: "webagent-ai" });
     if (pathname !== "/mcp" && pathname !== "/v1/files") return sendJson(res, 404, { error: "Not found" });
-    const tenantId = resolveTenantId(req.headers.authorization, tenantSecrets);
+    const tenantId = resolveTenantId(req.headers.authorization, tenantSecrets) ??
+      (process.env.ALLOW_INSECURE_LOCAL === "true" && process.env.NODE_ENV !== "production" ? "local" : undefined);
     if (!tenantId) return sendJson(res, 401, { error: "Unauthorized" });
     if (req.method === "POST" && pathname === "/v1/files") return await handleUpload(req, res, tenantId);
     if (pathname !== "/mcp") return sendJson(res, 404, { error: "Not found" });
@@ -346,7 +348,8 @@ const httpServer = createServer(async (req, res) => {
   }
 });
 
-void Promise.all([...tenantSecrets.keys()].map((tenantId) => taskStoreFor(tenantId).recover()))
+const startupTenantIds = tenantSecrets.size ? [...tenantSecrets.keys()] : ["local"];
+void Promise.all(startupTenantIds.map((tenantId) => taskStoreFor(tenantId).recover()))
   .then(() => runTaskWorker())
   .catch((error) => console.error("Task worker failed to start", error));
 httpServer.listen(PORT, () => console.log(`webagent-ai listening on port ${PORT}`));
