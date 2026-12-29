@@ -61,9 +61,9 @@ function buildServer() {
   }, async () => ({
     content: [{ type: "text", text: JSON.stringify({
       product: "WebAgent AI",
-      available: ["safe_url_validation", "browser_page_read", "file_upload", "uploaded_file_listing", "text_file_reading"],
-      planned: ["PDF_and_office_document_extraction", "OCR", "audio_download_and_transcription", "durable_task_queue", "user_sessions", "ChatGPT_Apps_SDK_attachment_bridge", "approval_workflows"],
-      limits: { maxUploadBytes: MAX_FILE_BYTES, browserMode: "isolated, unauthenticated read-only page inspection" },
+      available: ["safe_url_validation", "browser_page_read", "file_upload", "uploaded_file_listing", "text_file_reading", "durable_single_instance_task_queue", "task_progress_and_cancellation"],
+      planned: ["PDF_and_office_document_extraction", "OCR", "audio_download_and_transcription", "multi_tenant_user_sessions", "isolated_browser_workers", "ChatGPT_Apps_SDK_attachment_bridge", "approval_workflows"],
+      limits: { maxUploadBytes: MAX_FILE_BYTES, browserMode: "in-process, unauthenticated, read-only page inspection", taskQueue: "durable local JSON store; single service instance only" },
     }, null, 2) }],
   }));
 
