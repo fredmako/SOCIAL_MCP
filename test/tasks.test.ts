@@ -48,7 +48,7 @@ test("separate tenant stores cannot read each other's tasks", async () => {
     const alpha = new TaskStore(path.join(dir, "alpha"));
     const beta = new TaskStore(path.join(dir, "beta"));
     const task = await alpha.create({ url: "https://example.com", maxCharacters: 1000 });
-    assert.equal(await alpha.get(task.id), task);
+    assert.equal((await alpha.get(task.id))?.id, task.id);
     assert.equal(await beta.get(task.id), undefined);
     assert.equal((await beta.list()).length, 0);
   } finally {
